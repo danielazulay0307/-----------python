@@ -1,117 +1,124 @@
 import os
-import requests
 import time
 import hashlib
+import requests
+
+API_KEY = "3313a496d1a1f23110643acaf174cc2f85223874fc9c069f45a9f537e30d084d"
+
+# יוצרים חיבור קבוע כדי לייעל את הבקשות לשרת
+SESSION = requests.Session()
+SESSION.headers.update({"x-apikey": API_KEY})
 
 
-API_KEY = input("Enter your VirusTotal API key: ")
-HEADERS = {
-    "x-apikey": API_KEY
-}
+def calculate_hash(file_path, chunk_size=65536):
+    # מחשב חתימת SHA256 לקובץ בצורה בטוחה שלא תעמיס על הזיכרון.
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            sha256.update(chunk)
+    return sha256.hexdigest()
 
 
-# חישוב SHA256 של קובץ
-def calculate_hash(file_path):
-    with open(file_path, "rb") as file:
-        return hashlib.sha256(file.read()).hexdigest()
-
-
-
-# בדיקת קובץ ב-VirusTotal בעזרת ה-hash
 def check_hash(file_hash):
+    # בודק האם החתימה של הקובץ כבר קיימת במסד הנתונים של VirusTotal.
     url = f"https://www.virustotal.com/api/v3/files/{file_hash}"
-    response = requests.get(url, headers=HEADERS)
-
-    if response.status_code == 200:
-        data = response.json()
-        stats = data["data"]["attributes"]["last_analysis_stats"]
-
-        print("Scan results:", stats)
-
-        if stats["malicious"] > 0:
-            print("Virus detected!")
+    try:
+        response = SESSION.get(url)
+        if response.status_code == 200:
+            stats = response.json()["data"]["attributes"]["last_analysis_stats"]
+            print(f"Scan results: {stats}")
+            if stats.get("malicious", 0) > 0:
+                print("Warning: Virus detected!")
+            else:
+                print("File is clean (found in database).")
+            return True
+        elif response.status_code == 404:
+            return False
         else:
-            print("File is clean (found in database)")
-
-        return True
-
-    print("Hash not found in VirusTotal.")
-    return False
-
+            print(f"API Error: {response.status_code} - {response.text}")
+            return False
+    except requests.RequestException as e:
+        print(f"Network error: {e}")
+        return False
 
 
-# מעלה קובץ ל-VirusTotal
 def upload_file(file_path):
+    # מעלה קובץ חדש לשרת וממתין עד שהסריקה תסתיים.
     url = "https://www.virustotal.com/api/v3/files"
-
-    with open(file_path, "rb") as file:
-        files = {"file": file}
-        response = requests.post(url, headers=HEADERS, files=files)
-
-    if response.status_code != 200:
-        print("Error uploading file:", response.text)
-        return
-
-    analysis_id = response.json()["data"]["id"]
-    print("File uploaded. Analysis ID:", analysis_id)
-
-    # תוצאה
-    while True:
-        result_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
-        result = requests.get(result_url, headers=HEADERS)
-
-        if result.status_code != 200:
-            print("Error getting results:", result.text)
+    try:
+        with open(file_path, "rb") as file:
+            response = SESSION.post(url, files={"file": file})
+        
+        if response.status_code != 200:
+            print(f"Error uploading file: {response.text}")
             return
 
-        result_data = result.json()
-        status = result_data["data"]["attributes"]["status"]
+        analysis_id = response.json()["data"]["id"]
+        print(f"File uploaded. Analysis ID: {analysis_id}")
 
-        if status == "completed":
-            stats = result_data["data"]["attributes"]["stats"]
+        # לולאה שממתינה לתוצאות הסריקה
+        while True:
+            result_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
+            result = SESSION.get(result_url)
+            
+            if result.status_code != 200:
+                print(f"Error getting results: {result.text}")
+                return
 
-            print("Final results:", stats)
+            result_data = result.json()
+            status = result_data["data"]["attributes"]["status"]
 
-            if stats["malicious"] > 0:
-                print("Virus detected!")
-            else:
-                print("File is clean")
+            if status == "completed":
+                stats = result_data["data"]["attributes"]["stats"]
+                print(f"Final results: {stats}")
+                if stats.get("malicious", 0) > 0:
+                    print("Warning: Virus detected!")
+                else:
+                    print("File is clean.")
+                break
 
-            break
+            print("Waiting for scan to complete...")
+            try:
+                time.sleep(10)
+            except KeyboardInterrupt:
+                print("Scan interrupted by user.")
+                return
 
-        print("Waiting for scan...")
-        time.sleep(5)
+    except requests.RequestException as e:
+        print(f"Network error during upload: {e}")
 
 
-# סורק קובץ
 def scan_file(file_path):
-    print("Scanning:", file_path)
-
+    print(f"\nScanning file: {file_path}")
     file_hash = calculate_hash(file_path)
-    print("SHA256:", file_hash)
-
-    # First check by hash
+    print(f"SHA256: {file_hash}")
+    
     if not check_hash(file_hash):
         upload_file(file_path)
-
+    
+    # השהיה למניעת חריגה ממגבלת הבקשות של ה-API החינמי
+    time.sleep(15)
 
 
 def scan_folder(folder_path):
-    for item in os.listdir(folder_path):
-        full_path = os.path.join(folder_path, item)
-
-        if os.path.isfile(full_path):
-            print("\n File:", item)
+    # עובר על כל התיקיות והקבצים בצורה אוטומטית.
+    for root, dirs, files in os.walk(folder_path):
+        for file in files:
+            full_path = os.path.join(root, file)
             scan_file(full_path)
 
-        elif os.path.isdir(full_path):
-            print("\n Folder:", item)
-            scan_folder(full_path)
 
-
-# ==============================
-# Main
-# ==============================
 if __name__ == "__main__":
-    path = input("Enter folder path: ")
-    scan_folder(path)
+    path = input("Enter file or folder path: ").strip('"\'')
+    
+    if os.path.isfile(path):
+        # אם המשתמש הכניס נתיב של קובץ יחיד
+        scan_file(path)
+    elif os.path.isdir(path):
+        # אם המשתמש הכניס נתיב של תיקייה
+        scan_folder(path)
+    else:
+        print("Invalid path. Please enter a valid file or folder path.")
